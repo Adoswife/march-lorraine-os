@@ -56,13 +56,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Descomprimir el código fuente (.tar.gz)
+      - name: Descomprimir el código fuente y aplicar parche de cursores
         run: |
           tar -xzf march-lorraine-os-src-1.0.1.tar.gz
           shopt -s dotglob
           mv march-lorraine-os/* .
           rmdir march-lorraine-os
           rm -f march-lorraine-os-src-1.0.1.tar.gz
+
+          if [ -f cursores-patch.zip ]; then
+            unzip -o cursores-patch.zip
+            rm -f cursores-patch.zip
+          fi
 
       - name: Liberar espacio y elegir carpeta de trabajo
         run: |
