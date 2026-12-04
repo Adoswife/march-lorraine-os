@@ -56,7 +56,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Descomprimir el código fuente y aplicar parche de cursores
+      - name: Descomprimir el código fuente y aplicar parche
         run: |
           tar -xzf march-lorraine-os-src-1.0.1.tar.gz
           shopt -s dotglob
@@ -64,10 +64,12 @@ jobs:
           rmdir march-lorraine-os
           rm -f march-lorraine-os-src-1.0.1.tar.gz
 
-          if [ -f cursores-marche-lorraine-parche.zip ]; then
-            unzip -o cursores-marche-lorraine-parche.zip
-            rm -f cursores-marche-lorraine-parche.zip
-          fi
+          for z in *.zip; do
+            if [ -f "$z" ]; then
+              unzip -o "$z"
+              rm -f "$z"
+            fi
+          done
 
           # Limitar módulos de GRUB BIOS para no superar el límite de 480 KB (0x78000)
           sed -i 's/grub-mkstandalone -O i386-pc/grub-mkstandalone -O i386-pc --install-modules="biosdisk part_msdos part_gpt iso9660 udf fat ext2 normal boot linux configfile loopback search search_fs_file search_fs_uuid search_label ls cat echo test gfxterm all_video png" --fonts="" --locales="" --themes=""/' build/05-make-iso.sh
