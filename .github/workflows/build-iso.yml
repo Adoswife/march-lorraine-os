@@ -1,0 +1,266 @@
+name: Construir ISO
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Base de Ubuntu (resolute = 26.04 LTS, noble = 24.04 LTS)"
+        type: choice
+        options: [resolute, noble]
+        default: resolute
+      squashfs:
+        description: "Compresión (xz = ISO final, zstd = pruebas rápidas)"
+        type: choice
+        options: [xz, zstd]
+        default: xz
+      palette:
+        description: "Paleta de colores"
+        type: choice
+        options: [lorraine, azul]
+        default: lorraine
+      boot_test:
+        description: "Arrancar la ISO en QEMU (UEFI) y guardar capturas de pantalla"
+        type: boolean
+        default: true
+      publish:
+        description: "Publicar la ISO como pre-release en la pestaña Releases"
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-iso-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CI_SUITE: ${{ inputs.suite || 'resolute' }}
+  CI_SQUASHFS: ${{ inputs.squashfs || 'xz' }}
+  CI_PALETTE: ${{ inputs.palette || 'lorraine' }}
+
+jobs:
+  iso:
+    name: Construir y comprobar la ISO
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    permissions:
+      contents: write
+
+    steps:
+      - name: Descargar el código
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Descomprimir el código fuente (.tar.gz)
+        run: |
+          tar -xzf march-lorraine-os-src-1.0.1.tar.gz
+          shopt -s dotglob
+          mv march-lorraine-os/* .
+          rmdir march-lorraine-os
+          rm -f march-lorraine-os-src-1.0.1.tar.gz
+
+      - name: Liberar espacio y elegir carpeta de trabajo
+        run: |
+          echo "Antes:"; df -h / /mnt || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+                      /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          echo "Después:"; df -h / /mnt || true
+
+          best=""; best_avail=0
+          for d in /mnt /; do
+            avail="$(df -BG --output=avail "$d" 2>/dev/null | tail -1 | tr -dc '0-9')"
+            avail="${avail:-0}"
+            echo "$d: ${avail} GB libres"
+            if [ "$avail" -gt "$best_avail" ]; then best="$d"; best_avail="$avail"; fi
+          done
+          if [ "$best_avail" -lt 30 ]; then
+            echo "::error::Solo hay ${best_avail} GB libres y la construcción necesita unos 30 GB."
+            exit 1
+          fi
+          base="${best%/}/ml-build"
+          sudo mkdir -p "$base/work" "$base/out"
+          sudo chown -R "$(id -u):$(id -g)" "$base"
+          echo "WORKDIR=$base/work" >> "$GITHUB_ENV"
+          echo "OUTDIR=$base/out"   >> "$GITHUB_ENV"
+          echo "Se trabajará en $base ($best_avail GB libres)"
+
+      - name: Restaurar permisos de ejecución
+        run: |
+          while IFS= read -r -d '' f; do
+            [ "$(head -c2 "$f")" = "#!" ] && chmod +x "$f"
+          done < <(find build tests packaging overlay artwork -type f -print0)
+          find packaging -path '*/kio/servicemenus/*.desktop' -type f -exec chmod +x {} +
+          echo "Scripts ejecutables: $(find build tests packaging -type f -perm -u+x | wc -l)"
+
+      - name: Instalar dependencias de construcción
+        run: sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a ./build/00-install-host-deps.sh
+
+      - name: Comprobaciones estáticas (tests/lint.sh)
+        continue-on-error: true
+        run: ./tests/lint.sh
+
+      - name: Configurar la construcción
+        run: |
+          cat > build/config.local.env <<EOF
+          UBUNTU_SUITE="${CI_SUITE}"
+          SQUASHFS_COMP="${CI_SQUASHFS}"
+          PALETTE="${CI_PALETTE}"
+          EOF
+          cat build/config.local.env
+          (
+            source ./build/lib.sh
+            echo "ISO_NAME=$ISO_NAME" >> "$GITHUB_ENV"
+            echo "CI_VERSION=$VERSION" >> "$GITHUB_ENV"
+          )
+
+      - name: Construir la ISO (pasos 1 a 5)
+        run: sudo -E ./build/build-iso.sh
+
+      - name: Verificar la ISO (estructura, BIOS/UEFI, SHA-256)
+        run: sudo -E ./build/verify.sh
+
+      - name: Resumen
+        run: |
+          iso="$OUTDIR/$ISO_NAME"
+          sha="$(cut -d' ' -f1 "$iso.sha256")"
+          size="$(du -h "$iso" | cut -f1)"
+          {
+            echo "## March Lorraine OS $CI_VERSION"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Archivo | \`$ISO_NAME\` |"
+            echo "| Tamaño | $size |"
+            echo "| Base | Ubuntu $CI_SUITE |"
+            echo "| Compresión | $CI_SQUASHFS |"
+            echo "| Paleta | $CI_PALETTE |"
+            echo "| SHA-256 | \`$sha\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          ls -lh "$OUTDIR"
+
+      - name: Prueba de arranque UEFI en QEMU
+        if: ${{ github.event_name == 'push' || inputs.boot_test }}
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          sudo apt-get install -y --no-install-recommends socat >/dev/null
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+
+          ACCEL=()
+          if [ -w /dev/kvm ]; then ACCEL=(-enable-kvm -cpu host); else echo "::warning::Sin KVM: el arranque será muy lento."; fi
+
+          CODE=""; VARS=""
+          for c in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd; do [ -f "$c" ] && CODE="$c" && break; done
+          for v in /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do [ -f "$v" ] && VARS="$v" && break; done
+          [ -n "$CODE" ] && [ -n "$VARS" ] || { echo "::warning::No se encontró OVMF."; exit 1; }
+          cp "$VARS" "$RUNNER_TEMP/ovmf-vars.fd"
+
+          shots="$RUNNER_TEMP/boot-shots"; mkdir -p "$shots"
+          qemu-system-x86_64 "${ACCEL[@]}" -smp 4 -m 4096 -machine q35 \
+            -drive if=pflash,format=raw,unit=0,file="$CODE",readonly=on \
+            -drive if=pflash,format=raw,unit=1,file="$RUNNER_TEMP/ovmf-vars.fd" \
+            -cdrom "$OUTDIR/$ISO_NAME" -boot d -vga std -display none \
+            -monitor unix:"$RUNNER_TEMP/qmon.sock",server,nowait \
+            -daemonize -pidfile "$RUNNER_TEMP/qemu.pid"
+
+          shot() {
+            (echo "screendump $shots/$1.ppm"; sleep 2) | socat - UNIX-CONNECT:"$RUNNER_TEMP/qmon.sock" >/dev/null
+            python3 - "$shots/$1.ppm" "$shots/$1.png" <<'PY'
+          import sys
+          from PIL import Image, ImageStat
+          im = Image.open(sys.argv[1]).convert("RGB")
+          im.save(sys.argv[2])
+          mean = sum(ImageStat.Stat(im).mean) / 3
+          print(f"{sys.argv[2]}: {im.size[0]}x{im.size[1]}, brillo medio {mean:.1f}")
+          if mean < 3:
+              print("::warning::La captura está prácticamente negra.")
+          PY
+            rm -f "$shots/$1.ppm"
+          }
+          sleep 45;  shot "1-menu-grub"
+          sleep 195; shot "2-escritorio"
+          kill "$(cat "$RUNNER_TEMP/qemu.pid")" || true
+
+      - name: Guardar capturas del arranque
+        if: ${{ always() && (github.event_name == 'push' || inputs.boot_test) }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: capturas-de-arranque
+          path: ${{ runner.temp }}/boot-shots/*.png
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Publicar en GitHub Releases
+        if: ${{ github.ref_type == 'tag' || inputs.publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd "$OUTDIR"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag="$GITHUB_REF_NAME"; pre=""
+          else
+            tag="v${CI_VERSION}-ci${GITHUB_RUN_NUMBER}"; pre="--prerelease"
+          fi
+
+          split -b 1900M -d -a 2 "$ISO_NAME" "$ISO_NAME.part"
+          sha="$(cut -d' ' -f1 "$ISO_NAME.sha256")"
+
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          ## March Lorraine OS @VERSION@
+
+          La ISO está dividida en partes porque GitHub no admite archivos de más de 2 GiB en un Release.
+
+          **1. Descarga todos los archivos `.part00`, `.part01`… y el `.sha256`.**
+
+          **2. Únelos**
+
+          Linux / macOS:
+          ```
+          cat @ISO@.part* > @ISO@
+          sha256sum -c @ISO@.sha256
+          ```
+          Windows (símbolo del sistema, en la carpeta de las descargas):
+          ```
+          copy /b @ISO@.part* @ISO@
+          certutil -hashfile @ISO@ SHA256
+          ```
+          El resultado de SHA-256 debe ser:
+          ```
+          @SHA@
+          ```
+
+          **3. Grábala en una USB** (8 GB o más): mira `docs/USB.md`.
+          NOTES
+          sed -i -e "s|@VERSION@|${CI_VERSION}|g" -e "s|@ISO@|${ISO_NAME}|g" -e "s|@SHA@|${sha}|g" "$RUNNER_TEMP/notes.md"
+
+          files=("$ISO_NAME.sha256" "$ISO_NAME".part??)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber
+          else
+            gh release create "$tag" "${files[@]}" $pre \
+              --target "$GITHUB_SHA" \
+              --title "March Lorraine OS ${CI_VERSION} (${tag})" \
+              --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          echo "Release publicado: https://github.com" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Guardar la ISO como artefacto
+        uses: actions/upload-artifact@v7
+        with:
+          name: march-lorraine-os-iso
+          path: |
+            ${{ env.OUTDIR }}/*.iso
+            ${{ env.OUTDIR }}/*.iso.sha256
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
