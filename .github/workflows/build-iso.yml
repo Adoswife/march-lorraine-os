@@ -64,10 +64,11 @@ jobs:
           rmdir march-lorraine-os
           rm -f march-lorraine-os-src-1.0.1.tar.gz
 
-          if [ -f cursores-patch.zip ]; then
-            unzip -o cursores-patch.zip
-            rm -f cursores-patch.zip
+          if [ -f cursores-marche-lorraine-parche.zip ]; then
+            unzip -o cursores-marche-lorraine-parche.zip
+            rm -f cursores-marche-lorraine-parche.zip
           fi
+
 
       - name: Liberar espacio y elegir carpeta de trabajo
         run: |
