@@ -141,6 +141,9 @@ jobs:
       - name: Resumen
         run: |
           iso="$OUTDIR/$ISO_NAME"
+          if [ ! -f "$iso.sha256" ]; then
+            (cd "$OUTDIR" && sha256sum "$ISO_NAME" > "$ISO_NAME.sha256")
+          fi
           sha="$(cut -d' ' -f1 "$iso.sha256")"
           size="$(du -h "$iso" | cut -f1)"
           {
@@ -156,6 +159,7 @@ jobs:
             echo "| SHA-256 | \`$sha\` |"
           } >> "$GITHUB_STEP_SUMMARY"
           ls -lh "$OUTDIR"
+
 
       - name: Prueba de arranque UEFI en QEMU
         if: ${{ github.event_name == 'push' || inputs.boot_test }}
